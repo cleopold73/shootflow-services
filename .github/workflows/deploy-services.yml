@@ -7,6 +7,9 @@ on:
       - main
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
 env:
   ECR_REPOSITORY: shootflow-ecr-repo
   IMAGE_TAG: ${{ github.sha }}
@@ -71,7 +74,12 @@ jobs:
             smoke "${EXIFTOOL_VERSION}"
 
   build:
-    if: github.repository == 'cleopold73/shootflow-services' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: >-
+      github.repository_id == '1033483821' &&
+      ((github.repository_owner_id == '4400092' && github.repository == 'cleopold73/shootflow-services') ||
+       (github.repository_owner_id == '374459478' && github.repository == 'cleopold73-labs/shootflow-services')) &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     permissions:
       contents: read
       id-token: write
@@ -79,15 +87,10 @@ jobs:
     runs-on: [self-hosted, Linux, X64, leia, ubuntu-24.04, disposable, ci]
     outputs:
       image-digest: ${{ steps.build-image.outputs.digest }}
+      image-registry: ${{ steps.login-ecr.outputs.registry }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v3
-
-      - name: Configure AWS credentials via OIDC
-        uses: aws-actions/configure-aws-credentials@v2
-        with:
-          role-to-assume: arn:aws:iam::477763023369:role/ShootflowEcrStack-ShootflowEcrPublishRoleD613A83B-LPewO8BcbbSr
-          aws-region: ${{ env.AWS_REGION }}
 
       - name: Set up Python
         uses: actions/setup-python@v4
@@ -111,7 +114,6 @@ jobs:
         run: poetry build -f wheel
 
       - name: Determine wheel filename
-        id: wheel
         shell: bash
         run: |
           set -euo pipefail
@@ -123,7 +125,18 @@ jobs:
           fi
           WHEEL_FILE="$(basename "${files[0]}")"
           echo "WHEEL_FILE=${WHEEL_FILE}" | tee -a "$GITHUB_ENV"
-          echo "wheel_file=${WHEEL_FILE}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify the current main commit
+        run: bash .github/scripts/check-current-main.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          role-to-assume: arn:aws:iam::477763023369:role/ShootflowEcrStack-ShootflowEcrPublishRoleD613A83B-LPewO8BcbbSr
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: false
 
       - name: Login to Amazon ECR
         id: login-ecr
@@ -132,13 +145,18 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v2
 
+      - name: Confirm the current main commit before publishing
+        run: bash .github/scripts/check-current-main.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+
       - name: Build, tag, and push image to Amazon ECR
         id: build-image
         uses: docker/build-push-action@v4
         with:
           context: .
           file: ./Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
+          push: true
           # Set the platform to match your Lambda architecture:
           # - For x86_64 Lambda: linux/amd64
           # - For arm64 Lambda:  linux/arm64
@@ -158,40 +176,47 @@ jobs:
           cache-to: type=gha,mode=max
 
   trigger-infra:
-    if: github.repository == 'cleopold73/shootflow-services' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     permissions:
       contents: read
-      id-token: write
     needs: [build]
     runs-on: [self-hosted, Linux, X64, leia, ubuntu-24.04, disposable, ci]
     steps:
-      - name: Configure AWS credentials (for account ID)
-        uses: aws-actions/configure-aws-credentials@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          role-to-assume: arn:aws:iam::477763023369:role/ShootflowEcrStack-ShootflowEcrPublishRoleD613A83B-LPewO8BcbbSr
-          aws-region: ${{ env.AWS_REGION }}
+          persist-credentials: false
 
-      - name: Compute immutable IMAGE_URI from digest
-        id: compute-image-uri
-        shell: bash
+      - name: Verify the current main commit
+        run: bash .github/scripts/check-current-main.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Resolve the infrastructure repository by ID
+        id: infra-repository
+        env:
+          GH_TOKEN: ${{ secrets.INFRA_REPO_PAT }}
         run: |
           set -euo pipefail
-          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-          REGION="${{ env.AWS_REGION }}"
-          REPO="${{ env.ECR_REPOSITORY }}"
-          DIGEST="${{ needs.build.outputs.image-digest }}"
-          if [[ -z "$DIGEST" ]]; then
-            echo "Image digest not available from build job." >&2
+          repository=$(bash .github/scripts/resolve-infra-repository.sh)
+          echo "repository=${repository}" >> "$GITHUB_OUTPUT"
+
+      - name: Compute immutable IMAGE_URI from digest
+        shell: bash
+        env:
+          REGISTRY: ${{ needs.build.outputs.image-registry }}
+          DIGEST: ${{ needs.build.outputs.image-digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ||
+                ! "$REGISTRY" =~ ^[0-9]{12}\.dkr\.ecr\.${AWS_REGION}\.amazonaws\.com$ ]]; then
+            echo "Expected the registry and immutable digest from the ECR build." >&2
             exit 1
           fi
-          REGISTRY="${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com"
-          IMAGE_URI="${REGISTRY}/${REPO}@${DIGEST}"
-          echo "IMAGE_URI=${IMAGE_URI}" | tee -a "$GITHUB_ENV"
+          echo "IMAGE_URI=${REGISTRY}/${ECR_REPOSITORY}@${DIGEST}" >> "$GITHUB_ENV"
 
       - name: Checkout infra repository
         uses: actions/checkout@v4
         with:
-          repository: cleopold73/shootflow-infra
+          repository: ${{ steps.infra-repository.outputs.repository }}
           token: ${{ secrets.INFRA_REPO_PAT }}
           ref: main
           path: infra-repo
@@ -211,6 +236,8 @@ jobs:
         env:
           CI_COMMIT_SHA: ${{ github.sha }}
           GH_TOKEN: ${{ secrets.INFRA_REPO_PAT }}
+          INFRA_REPOSITORY: ${{ steps.infra-repository.outputs.repository }}
+          SOURCE_GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -222,8 +249,12 @@ jobs:
             git switch -c "$branch"
             git add shootflow_infra/image_uri.txt
             git commit -m "chore: update image_uri.txt to ${MASKED_IMAGE_URI} (source: ${CI_COMMIT_SHA})"
+            repository=$(bash ../.github/scripts/resolve-infra-repository.sh)
+            test "$repository" = "$INFRA_REPOSITORY"
+            GH_TOKEN="$SOURCE_GITHUB_TOKEN" bash ../.github/scripts/check-current-main.sh
+            unset SOURCE_GITHUB_TOKEN
             git push origin "HEAD:$branch"
-            gh pr create --repo cleopold73/shootflow-infra --base main --head "$branch" \
+            gh pr create --repo "$INFRA_REPOSITORY" --base main --head "$branch" \
               --title "Deploy services image ${CI_COMMIT_SHA}" \
               --body "Update the immutable image built and tested by services run ${GITHUB_RUN_ID}. Infrastructure validation and human merge remain required."
           else

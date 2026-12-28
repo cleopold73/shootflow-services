@@ -159,8 +159,16 @@ docker run --rm -e _HANDLER="src.handlers.s3_ingest:handler" shootflow:local
    - Each function sets its own **image command** (e.g., `["src.handlers.flickr_poster:handler"]`).
 
 2. **Services repo** (`shootflow-services`)
-   - CI builds the Docker image once, pushes to ECR with tag & digest.
-   - CI (or infra pipeline) updates all Lambda functions to the **new image digest**.
+   - CI tests the Lambda image. A push or manual dispatch from current `main` publishes to ECR.
+   - CI resolves the infrastructure repository by its GitHub repository ID, then opens a PR against `main` with the new image digest. A human reviews and merges the PR to deploy the image.
+
+Freeze publishing while transferring the repositories. Authorize `INFRA_REPO_PAT`
+for the private infrastructure repository under the receiving owner, with
+permission to check out the repository, push the proposal branch, and open the
+pull request. After transfer, verify a current `main` run publishes the image and
+creates the digest PR at the new destination before retiring the old ECR trust
+and workflow owner identities. Before a reverse transfer, verify and stage the
+rollback OIDC trust and authorize the token for the restored infrastructure owner.
 
 ---
 
