@@ -9,6 +9,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
+  queue: max
 
 env:
   ECR_REPOSITORY: shootflow-ecr-repo
